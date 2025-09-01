@@ -1,0 +1,193 @@
+# LangGraph configuration for the PDF QA & validation service
+# Defines two pipelines: generate_questions and validate_answers
+
+nodes:
+  # 1. Questions Generation API
+  - id: ReceiveGenerate
+    type: http.trigger
+    params:
+      method: POST
+      path: /generate_questions/
+
+  - id: ValidateInput
+    type: function.call
+    func: |
+      def validate_input(file, s3_url):
+          if not file and not s3_url:
+              raise ValueError("Either file or s3_url is required")
+          if file and s3_url:
+              raise ValueError("Provide only one of file or s3_url")
+          return True
+
+  - id: DownloadOrRead
+    type: choice
+    condition: "{{inputs.s3_url}} != None"
+    branches:
+      - when: true
+        next: DownloadFromS3
+      - when: false
+        next: ReadUploadedFile
+
+  - id: DownloadFromS3
+    type: function.call
+    func: |
+      from io import BytesIO
+      def download_from_s3(s3_url):
+          if not s3_url.startswith("s3://"):
+              raise ValueError("Invalid S3 URL")
+          bucket, key = s3_url.replace("s3://", "").split("/",1)
+          obj = s3.get_object(Bucket=bucket, Key=key)
+          return BytesIO(obj["Body"].read())
+
+  - id: ReadUploadedFile
+    type: function.call
+    func: |
+      async def read_file(file):
+          return await file.read()
+
+  - id: WriteTempPDF
+    type: function.call
+    func: |
+      import tempfile
+      def write_temp_pdf(content):
+          tmp = tempfile.NamedTemporaryFile(suffix=".pdf", delete=True)
+          tmp.write(content)
+          tmp.flush()
+          return tmp.name
+
+  - id: CheckEmbeddings
+    type: function.call
+    func: |
+      exists = vector_store.check_if_record_exist(book_id)
+      return exists
+
+  - id: CreateEmbeddings
+    type: function.call
+    func: |
+      def create(path, book_id):
+          return embedding_generator.create_embeddings(path, book_id)
+
+  - id: GenerateQnA
+    type: function.call
+    func: |
+      def generate(book_id, user_id):
+          return question_generator.generate_questions_for_book(book_id, user_id)
+
+  - id: StoreQnA
+    type: function.call
+    func: |
+      def store(user_id, book_id, qa):
+          return store_qa.store_questions_answers(user_id, book_id, qa)
+
+  - id: FetchStored
+    type: function.call
+    func: |
+      def fetch(user_id, book_id):
+          return store_qa.fetch_questions_answers(user_id, book_id)
+
+  - id: FormatResponse
+    type: function.call
+    func: |
+      def format_api_response(user_id, book_id, chapters, row_id, created_on):
+          # existing format_api_response implementation
+          return format_api_response(user_id, book_id, chapters, row_id, created_on)
+
+  - id: SendGenerateResponse
+    type: http.response
+
+  # 2. Answers Validation API
+  - id: ReceiveValidate
+    type: http.trigger
+    params:
+      method: POST
+      path: /validate_answers/
+
+  - id: ValidatePayload
+    type: function.call
+    func: |
+      def validate_payload(payload):
+          if not payload.get('user_id') or not payload.get('row_id') or not payload.get('list'):
+              raise ValueError('Missing required fields')
+          return True
+
+  - id: FetchQuestions
+    type: function.call
+    func: |
+      def fetch_qna(row_id):
+          return fetch_questions_from_db(row_id)
+
+  - id: MapQuestions
+    type: function.call
+    func: |
+      def build_question_map(chapters):
+          # build question_map logic as in validation_api
+          return question_map
+
+  - id: ValidateEach
+    type: loop
+    iterator: user_answers_list
+    body:
+      - id: ValidateSingle
+        type: function.call
+        func: |
+          def validate_single(q_map, user_ans):
+              # local or LLM validation logic
+              return validated_result
+      - id: CollectResults
+        type: aggregator
+        key: validated_results
+
+  - id: SendValidateResponse
+    type: http.response
+
+edges:
+  # generate_questions flow
+  - from: ReceiveGenerate
+    to: ValidateInput
+  - from: ValidateInput
+    to: DownloadOrRead
+
+  - from: DownloadOrRead
+    to: DownloadFromS3
+    condition: "{{inputs.s3_url}} != None"
+  - from: DownloadOrRead
+    to: ReadUploadedFile
+    condition: "{{inputs.s3_url}} == None"
+
+  - from: DownloadFromS3
+    to: WriteTempPDF
+  - from: ReadUploadedFile
+    to: WriteTempPDF
+
+  - from: WriteTempPDF
+    to: CheckEmbeddings
+  - from: CheckEmbeddings
+    to: GenerateQnA
+    condition: true
+  - from: CheckEmbeddings
+    to: CreateEmbeddings
+    condition: false
+
+  - from: CreateEmbeddings
+    to: GenerateQnA
+
+  - from: GenerateQnA
+    to: StoreQnA
+  - from: StoreQnA
+    to: FetchStored
+  - from: FetchStored
+    to: FormatResponse
+  - from: FormatResponse
+    to: SendGenerateResponse
+
+  # validate_answers flow
+  - from: ReceiveValidate
+    to: ValidatePayload
+  - from: ValidatePayload
+    to: FetchQuestions
+  - from: FetchQuestions
+    to: MapQuestions
+  - from: MapQuestions
+    to: ValidateEach
+  - from: ValidateEach
+    to: SendValidateResponse

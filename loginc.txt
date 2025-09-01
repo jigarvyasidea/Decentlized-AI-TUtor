@@ -1,0 +1,76 @@
+from store_questions_answers import StoreQuestionsAnswers
+from llm_question_generator import LLMQuestionGenerator
+
+store_qa = StoreQuestionsAnswers()
+question_generator = LLMQuestionGenerator()
+
+def handle_with_number(state: AITutorState) -> AITutorState:
+    print(f"Generating or retrieving {state['num_q']} questions...")
+    total_questions = state["num_q"]
+    book_id = state["book_id"]
+    user_id = state["user_id"]
+
+    # 🔍 First, try to fetch from DB
+    existing_data = store_qa.fetch_questions_answers(user_id, book_id)
+    if existing_data and existing_data["chapters"]:
+        print("✅ Existing questions found in DB. Returning those.")
+        state["existing_questions"] = existing_data["chapters"]
+        return state
+
+    # 📘 Retrieve all chapters
+    retrieved_chapters = question_generator.vector_store.retrieve_relevant_chapter_chunks(book_id, "", k=50)
+    chapter_names = list(dict.fromkeys(chunk["chapter_name"] for chunk in retrieved_chapters))
+    num_chapters = len(chapter_names)
+
+    if num_chapters == 0:
+        print("❌ No chapters found. Cannot generate questions.")
+        return state
+
+    base_questions_per_chapter = total_questions // num_chapters
+    remainder = total_questions % num_chapters
+
+    distributed_counts = []
+    for i, chapter_name in enumerate(chapter_names):
+        count = base_questions_per_chapter + (1 if i < remainder else 0)
+        distributed_counts.append((chapter_name, count))
+
+    all_generated_qa = []
+    for chapter_name, count in distributed_counts:
+        print(f"Generating {count} questions for {chapter_name}")
+        # Use existing logic to generate questions from LLM
+        chapter_chunks = question_generator.vector_store.retrieve_relevant_chapter_chunks(book_id, chapter_name, k=10)
+        combined_text = " ".join(chunk["text"] for chunk in chapter_chunks)[:6000]
+        prompt = QUESTION_GENERATION_PROMPT.format(text=combined_text, chapter_name=chapter_name)
+
+        try:
+            response = question_generator.llm.invoke(prompt)
+            response_text = response.content if hasattr(response, "content") else str(response)
+
+            json_start = response_text.find("{")
+            json_end = response_text.rfind("}")
+            if json_start == -1 or json_end == -1:
+                continue
+
+            qa_json = json.loads(response_text[json_start:json_end+1])
+
+            if "questions_answers" not in qa_json:
+                continue
+
+            all_generated_qa.append({
+                "user_id": user_id,
+                "book_id": book_id,
+                "chapter_name": chapter_name,
+                "chapter_number": len(all_generated_qa) + 1,
+                "questions_answers": qa_json["questions_answers"]
+            })
+
+        except Exception as e:
+            print(f"❌ Error generating for {chapter_name}: {e}")
+            continue
+
+    # ✅ Store in DB
+    if all_generated_qa:
+        store_qa.store_questions_answers(user_id, book_id, all_generated_qa)
+        state["existing_questions"] = all_generated_qa
+
+    return state
